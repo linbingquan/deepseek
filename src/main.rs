@@ -1,0 +1,117 @@
+use clap::Parser;
+use deepseek::cli::Cli;
+use deepseek::client::AppError;
+use deepseek::client::http::DeepSeekClient;
+use deepseek::config::{eprint_verbose_info, format_api_key_display, load};
+use deepseek::prompt::resolve_prompt_from_stdin;
+use deepseek::run::{RunOptions, run_with};
+use std::io::IsTerminal;
+use std::process;
+
+fn handle_error_and_exit(err: AppError, verbose: bool) -> ! {
+    // A closed downstream pipe (`deepseek ... | head -n 5`) is user intent, not
+    // an error: exit quietly so the pipeline does not print noise.
+    if err.is_broken_pipe() {
+        process::exit(0);
+    }
+    let (code, message) = err.classify();
+    if verbose {
+        eprintln!("Error: {}", err);
+        let mut source = std::error::Error::source(&err);
+        while let Some(cause) = source {
+            eprintln!("  caused by: {}", cause);
+            source = cause.source();
+        }
+    } else {
+        eprintln!("{}", message);
+    }
+    process::exit(code);
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let verbose = cli.verbose;
+
+    let effective_config = load(
+        cli.config.as_deref(),
+        cli.provider.as_deref(),
+        cli.model.as_deref(),
+        verbose,
+        cli.dry_run,
+    )
+    .unwrap_or_else(|e| {
+        let message = e.to_string();
+        eprintln!("Config error: {}", message);
+        if verbose {
+            let mut source = std::error::Error::source(&e);
+            while let Some(cause) = source {
+                let cause_message = cause.to_string();
+                // Parse/read errors already include their source in the
+                // top-level message; don't print the same text twice.
+                if !message.contains(&cause_message) {
+                    eprintln!("  caused by: {}", cause_message);
+                }
+                source = cause.source();
+            }
+        }
+        process::exit(1);
+    });
+
+    if cli.dry_run {
+        // Diagnostics go to stderr so `deepseek ... > out.txt` stays clean.
+        eprintln!("Effective config:");
+        eprintln!("  Provider:  {}", effective_config.provider);
+        eprintln!("  BaseURL:   {}", effective_config.base_url);
+        eprintln!("  Model:     {}", effective_config.model);
+        eprintln!(
+            "  API Key:   {}",
+            format_api_key_display(&effective_config.api_key)
+        );
+        if let Some(s) = cli.system.as_deref() {
+            eprintln!("  System:    <{} chars>", s.chars().count());
+        }
+        eprintln!(
+            "Dry run: request would be sent to {} (model: {})",
+            effective_config.base_url, effective_config.model
+        );
+        process::exit(0);
+    }
+
+    if verbose && let Some(ref key) = effective_config.api_key {
+        eprint_verbose_info(
+            key,
+            &effective_config.base_url,
+            &effective_config.model,
+            cli.system.as_deref(),
+        );
+    }
+
+    let prompt = resolve_prompt_from_stdin(cli.prompt.clone())
+        .unwrap_or_else(|e| handle_error_and_exit(AppError::Prompt(e), verbose));
+
+    let Some(api_key) = effective_config.api_key else {
+        eprintln!("Config error: api_key not configured");
+        process::exit(1);
+    };
+    let client = match DeepSeekClient::new(effective_config.base_url, api_key) {
+        Ok(client) => client,
+        Err(e) => handle_error_and_exit(e, verbose),
+    };
+
+    let options = RunOptions {
+        model: &effective_config.model,
+        prompt: &prompt,
+        system: cli.system.as_deref(),
+        disable_thinking: cli.no_thinking,
+        stream: !cli.no_stream,
+        // ANSI colour is only ever emitted on stderr, and only for a human at
+        // a terminal. stdout stays byte-clean for pipes and redirection.
+        color: std::io::stderr().is_terminal(),
+    };
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    if let Err(e) = run_with(&client, &options, stdout.lock(), stderr.lock()).await {
+        handle_error_and_exit(e, verbose);
+    }
+}

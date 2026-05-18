@@ -1,0 +1,83 @@
+use clap::Parser;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = crate::consts::APP_NAME, version)]
+pub struct Cli {
+    /// The prompt to send to the model. Omit to read from stdin (e.g., pipe input).
+    pub prompt: Option<String>,
+
+    /// System prompt to configure the model's behavior
+    #[arg(long)]
+    pub system: Option<String>,
+
+    /// Model to use. Overrides config file and default.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Provider to use (overrides config file)
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Custom path to config file
+    #[arg(long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Disable streaming: wait for the whole response, then print it
+    #[arg(long = "no-stream")]
+    pub no_stream: bool,
+
+    /// Disable model thinking entirely (sends thinking: {type:"disabled"}).
+    /// Without it, reasoning is requested and written to stderr; stdout stays
+    /// response-only either way.
+    #[arg(long = "no-thinking")]
+    pub no_thinking: bool,
+
+    /// Print effective config to stderr and exit without sending a request
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Print diagnostics (config file, provider, base URL) to stderr
+    #[arg(long)]
+    pub verbose: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thinking_enabled_by_default() {
+        let cli = Cli::parse_from(vec!["deepseek", "hello"]);
+        assert!(!cli.no_thinking, "thinking must be on by default");
+        assert!(!cli.no_stream, "streaming must be on by default");
+    }
+
+    #[test]
+    fn test_no_stream_flag() {
+        let cli = Cli::parse_from(vec!["deepseek", "--no-stream", "hello"]);
+        assert!(cli.no_stream);
+    }
+
+    #[test]
+    fn test_no_thinking_flag() {
+        let cli = Cli::parse_from(vec!["deepseek", "--no-thinking", "hello"]);
+        assert!(cli.no_thinking);
+    }
+
+    #[test]
+    fn test_config_path_accepts_path() {
+        let cli = Cli::parse_from(vec!["deepseek", "--config", "/tmp/x.toml", "hi"]);
+        assert_eq!(
+            cli.config.as_deref(),
+            Some(std::path::Path::new("/tmp/x.toml"))
+        );
+    }
+
+    #[test]
+    fn test_retired_flags_are_rejected() {
+        // Legacy `--stream` / `--no-reasoning` are gone in this breaking change.
+        assert!(Cli::try_parse_from(vec!["deepseek", "--stream", "false", "hi"]).is_err());
+        assert!(Cli::try_parse_from(vec!["deepseek", "--no-reasoning", "hi"]).is_err());
+    }
+}
