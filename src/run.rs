@@ -1,4 +1,5 @@
 use crate::client::{ApiClient, AppError, OutputChunk};
+use crate::message::Message;
 use futures_util::StreamExt;
 use std::io::Write;
 
@@ -16,13 +17,24 @@ fn write_and_flush<W: Write>(out: &mut W, text: &str) -> Result<(), AppError> {
 /// Inputs for one completion run.
 pub struct RunOptions<'a> {
     pub model: &'a str,
-    pub prompt: &'a str,
-    pub system: Option<&'a str>,
+    /// The full message list for this run. Today the CLI builds either
+    /// `[system?, user]`, but the runner is deliberately agnostic — a future
+    /// multi-turn session or tool loop simply supplies a longer list. Owned so
+    /// the options value stays self-contained (no borrow of a separate Vec).
+    pub messages: Vec<Message>,
     /// Send `thinking: {type:"disabled"}` so the model does not think at all.
     pub disable_thinking: bool,
     pub stream: bool,
     /// Colour reasoning on stderr (only true when stderr is a terminal).
     pub color: bool,
+}
+
+/// The collected result of one run. `answer` is the exact bytes written to
+/// stdout (content only, no reasoning), captured so a future session layer can
+/// append the assistant turn without re-reading stdout or touching this file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +58,9 @@ struct Emitter<O: Write, E: Write> {
     /// colour codes do not count as visible text. Used to avoid a dangling
     /// prompt after a thinking-only response without adding blank lines.
     err_ends_with_newline: bool,
+    /// Exact content bytes written to stdout, collected for a future session
+    /// layer. Reasoning is never captured — it must not enter the message list.
+    answer: String,
 }
 
 impl<O: Write, E: Write> Emitter<O, E> {
@@ -58,6 +73,7 @@ impl<O: Write, E: Write> Emitter<O, E> {
             styled: false,
             reasoning_seen: false,
             err_ends_with_newline: true,
+            answer: String::new(),
         }
     }
 
@@ -88,6 +104,9 @@ impl<O: Write, E: Write> Emitter<O, E> {
                 self.write_err_text(&text)
             }
             OutputChunk::Content(text) => {
+                // Capture every content byte, including whitespace-only deltas,
+                // so `answer` is byte-identical to stdout.
+                self.answer.push_str(&text);
                 if text.trim().is_empty() {
                     // Forward verbatim for byte parity, but don't end Think yet.
                     return write_and_flush(&mut self.out, &text);
@@ -123,32 +142,39 @@ impl<O: Write, E: Write> Emitter<O, E> {
     }
 }
 
-/// Drive one chat completion: content to `out`, reasoning to `err`.
+/// Execute one conversational turn: content to `out`, reasoning to `err`.
 ///
-/// This lives in the library so it can be tested with a mock [`ApiClient`]
-/// and captured writers; `main` only resolves CLI, config and prompt.
+/// This is the single control-flow seam of the program. Today a turn is one
+/// API call. Adding tools later means looping here — call the client, inspect
+/// for tool calls, execute them, append their results as messages, and call
+/// again — without changing the CLI, config, output routing or session layer.
+///
+/// Lives in the library so it can be tested with a mock [`ApiClient`] and
+/// captured writers; `main` only resolves CLI, config and prompt.
 pub async fn run_with<C, O, E>(
     client: &C,
     opts: &RunOptions<'_>,
     out: O,
     err: E,
-) -> Result<(), AppError>
+) -> Result<RunOutcome, AppError>
 where
     C: ApiClient + ?Sized,
     O: Write,
     E: Write,
 {
     let mut emitter = Emitter::new(out, err, opts.color);
-    // `drive` returns early on `?`, but `finish` must always run so a
+    // `run_turn` returns early on `?`, but `finish` must always run so a
     // mid-stream error cannot leave the terminal stuck in dim + italic.
-    let result = drive(client, opts, &mut emitter).await;
+    let result = run_turn(client, opts, &mut emitter).await;
     let finish = emitter.finish();
-    result.and(finish)
+    result.and(finish).map(|()| RunOutcome {
+        answer: emitter.answer,
+    })
 }
 
 /// Feed chunks into `emitter`. Kept separate from [`run_with`] so that a `?`
 /// here never skips the terminal reset in `finish`.
-async fn drive<C, O, E>(
+async fn run_turn<C, O, E>(
     client: &C,
     opts: &RunOptions<'_>,
     emitter: &mut Emitter<O, E>,
@@ -160,14 +186,14 @@ where
 {
     if opts.stream {
         let mut stream = client
-            .chat_stream(opts.model, opts.prompt, opts.system, opts.disable_thinking)
+            .chat_stream(opts.model, &opts.messages, opts.disable_thinking)
             .await?;
         while let Some(chunk) = stream.next().await {
             emitter.emit(chunk?)?;
         }
     } else {
         let chunks = client
-            .chat(opts.model, opts.prompt, opts.system, opts.disable_thinking)
+            .chat(opts.model, &opts.messages, opts.disable_thinking)
             .await?;
         for chunk in chunks {
             emitter.emit(chunk)?;
@@ -179,6 +205,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::Role;
     use async_trait::async_trait;
     use futures_util::stream;
     use std::pin::Pin;
@@ -205,12 +232,12 @@ mod tests {
         async fn chat(
             &self,
             model: &str,
-            prompt: &str,
-            system: Option<&str>,
+            messages: &[Message],
             disable_thinking: bool,
         ) -> Result<Vec<OutputChunk>, AppError> {
+            let roles: Vec<&str> = messages.iter().map(|m| role_name(&m.role)).collect();
             self.calls.lock().unwrap().push(format!(
-                "chat model={model} prompt={prompt} system={system:?} disable_thinking={disable_thinking}"
+                "chat model={model} roles={roles:?} disable_thinking={disable_thinking}"
             ));
             Ok(self.reply.lock().unwrap().clone())
         }
@@ -218,21 +245,30 @@ mod tests {
         async fn chat_stream(
             &self,
             model: &str,
-            prompt: &str,
-            system: Option<&str>,
+            messages: &[Message],
             disable_thinking: bool,
         ) -> Result<
             Pin<Box<dyn futures_util::Stream<Item = Result<OutputChunk, AppError>> + Send>>,
             AppError,
         > {
+            let roles: Vec<&str> = messages.iter().map(|m| role_name(&m.role)).collect();
             self.calls.lock().unwrap().push(format!(
-                "stream model={model} prompt={prompt} system={system:?} disable_thinking={disable_thinking}"
+                "stream model={model} roles={roles:?} disable_thinking={disable_thinking}"
             ));
             let chunks = std::mem::take(&mut *self.chunks.lock().unwrap());
             Ok(Box::pin(stream::iter(chunks)))
         }
     }
 
+    fn role_name(role: &Role) -> &'static str {
+        match role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+        }
+    }
+
+    /// Build a RunOptions with a standard `[system?, user]` message list.
     fn options<'a>(
         model: &'a str,
         prompt: &'a str,
@@ -241,10 +277,14 @@ mod tests {
         stream: bool,
         color: bool,
     ) -> RunOptions<'a> {
+        let mut messages = Vec::new();
+        if let Some(sys) = system {
+            messages.push(Message::system(sys));
+        }
+        messages.push(Message::user(prompt));
         RunOptions {
             model,
-            prompt,
-            system,
+            messages,
             disable_thinking,
             stream,
             color,
@@ -501,6 +541,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_outcome_answer_is_byte_identical_to_stdout() {
+        // The captured answer is what a future session layer will append as
+        // the assistant turn. It must match stdout exactly — including a
+        // whitespace-only delta — but never contain reasoning.
+        let client = MockClient::new(
+            vec![
+                Ok(reasoning("think")),
+                Ok(content("Hello ")),
+                Ok(content("  ")),
+                Ok(content("world")),
+            ],
+            vec![],
+        );
+        let mut out = RecordingWriter::default();
+        let mut err = RecordingWriter::default();
+        let outcome = run_with(
+            &client,
+            &options("m", "hi", None, false, true, false),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.answer, String::from_utf8(out.data).unwrap());
+        assert_eq!(outcome.answer, "Hello   world");
+        assert!(!outcome.answer.contains("think"));
+    }
+
+    #[tokio::test]
     async fn test_non_streaming_writes_each_channel_once() {
         let client = MockClient::new(
             vec![],
@@ -537,7 +607,7 @@ mod tests {
 
         assert_eq!(
             client.calls.lock().unwrap()[0],
-            "stream model=model-x prompt=the prompt system=Some(\"sys\") disable_thinking=true"
+            "stream model=model-x roles=[\"system\", \"user\"] disable_thinking=true"
         );
     }
 

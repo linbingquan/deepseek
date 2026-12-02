@@ -3,6 +3,7 @@ use deepseek::cli::Cli;
 use deepseek::client::AppError;
 use deepseek::client::http::DeepSeekClient;
 use deepseek::config::{eprint_verbose_info, format_api_key_display, load};
+use deepseek::message::Message;
 use deepseek::prompt::resolve_prompt_from_stdin;
 use deepseek::run::{RunOptions, run_with};
 use std::io::IsTerminal;
@@ -99,10 +100,19 @@ async fn main() {
         Err(e) => handle_error_and_exit(e, verbose),
     };
 
+    // Assemble the message list here — the only place that knows the CLI
+    // shape (optional system + one user prompt). The runner, client and wire
+    // layer all consume a generic message list, so a future session/tool loop
+    // only needs to build a longer list at this boundary.
+    let mut messages = Vec::new();
+    if let Some(sys) = cli.system.as_deref() {
+        messages.push(Message::system(sys));
+    }
+    messages.push(Message::user(&prompt));
+
     let options = RunOptions {
         model: &effective_config.model,
-        prompt: &prompt,
-        system: cli.system.as_deref(),
+        messages,
         disable_thinking: cli.no_thinking,
         stream: !cli.no_stream,
         // ANSI colour is only ever emitted on stderr, and only for a human at

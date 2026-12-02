@@ -2,6 +2,7 @@ use super::ApiClient;
 use super::error::AppError;
 use super::sse::SseParser;
 use super::OutputChunk;
+use crate::message::Message;
 use async_trait::async_trait;
 use futures_util::Stream;
 use serde_json::Value;
@@ -9,20 +10,14 @@ use std::pin::Pin;
 
 /// Build the JSON body for a chat completion request.
 ///
+/// The message list is passed through verbatim: whatever the caller assembled
+/// (today: optional system + one user) becomes the API's `messages` array.
+/// `Message` is `Serialize`, so no per-role hand-building is needed here.
+///
 /// `disable_thinking` adds `thinking: {"type":"disabled"}` — the documented
 /// DeepSeek switch for turning thinking off at the request level. This is a
 /// CLI flag only; it is never written to any config file.
-pub fn build_request(
-    model: &str,
-    prompt: &str,
-    system: Option<&str>,
-    disable_thinking: bool,
-) -> Value {
-    let mut messages = Vec::new();
-    if let Some(sys) = system {
-        messages.push(serde_json::json!({ "role": "system", "content": sys }));
-    }
-    messages.push(serde_json::json!({ "role": "user", "content": prompt }));
+pub fn build_request(model: &str, messages: &[Message], disable_thinking: bool) -> Value {
     let mut body = serde_json::json!({ "model": model, "messages": messages });
     if disable_thinking {
         body["thinking"] = serde_json::json!({ "type": "disabled" });
@@ -98,11 +93,10 @@ impl ApiClient for DeepSeekClient {
     async fn chat(
         &self,
         model: &str,
-        prompt: &str,
-        system: Option<&str>,
+        messages: &[Message],
         disable_thinking: bool,
     ) -> Result<Vec<OutputChunk>, AppError> {
-        let mut body = build_request(model, prompt, system, disable_thinking);
+        let mut body = build_request(model, messages, disable_thinking);
         body["stream"] = Value::Bool(false);
 
         let resp = self.send(body).await?;
@@ -129,11 +123,10 @@ impl ApiClient for DeepSeekClient {
     async fn chat_stream(
         &self,
         model: &str,
-        prompt: &str,
-        system: Option<&str>,
+        messages: &[Message],
         disable_thinking: bool,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<OutputChunk, AppError>> + Send>>, AppError> {
-        let mut body = build_request(model, prompt, system, disable_thinking);
+        let mut body = build_request(model, messages, disable_thinking);
         body["stream"] = Value::Bool(true);
 
         let resp = self.send(body).await?;
@@ -165,18 +158,39 @@ mod tests {
 
     #[test]
     fn test_build_request_messages_and_model() {
-        let body = build_request("model-x", "the prompt", Some("be nice"), false);
+        let msgs = vec![Message::system("be nice"), Message::user("the prompt")];
+        let body = build_request("model-x", &msgs, false);
         assert_eq!(body["model"], "model-x");
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "be nice");
+        assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[1]["content"], "the prompt");
         assert!(body.get("thinking").is_none());
     }
 
     #[test]
+    fn test_build_request_passes_through_many_messages() {
+        // Proves the seam: a multi-turn history is forwarded verbatim, no
+        // code change needed when the CLI later produces more than one turn.
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+        ];
+        let body = build_request("m", &msgs, false);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(messages[2]["content"], "a1");
+    }
+
+    #[test]
     fn test_disable_thinking_adds_request_field() {
-        let body = build_request("m", "hi", None, true);
+        let msgs = vec![Message::user("hi")];
+        let body = build_request("m", &msgs, true);
         assert_eq!(body["thinking"]["type"], "disabled");
     }
 

@@ -2,6 +2,7 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod consts;
+pub mod message;
 pub mod prompt;
 pub mod run;
 
@@ -13,6 +14,7 @@ pub use client::http::DeepSeekClient;
 pub use config::EffectiveConfig;
 pub use config::format_api_key_display;
 pub use config::{ConfigError, load, mask_key};
+pub use message::{Content, Message, Role};
 pub use prompt::resolve_prompt;
 pub use prompt::resolve_prompt_from_stdin;
-pub use run::{RunOptions, run_with};
+pub use run::{RunOutcome, RunOptions, run_with};
