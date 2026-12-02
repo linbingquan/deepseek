@@ -2,7 +2,15 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = crate::consts::APP_NAME, version)]
+#[command(
+    name = crate::consts::APP_NAME,
+    version = concat!(
+        "Version: ", env!("CARGO_PKG_VERSION"), " (", env!("DS_HASH"), " ", env!("DS_DATE"), ")\n",
+        "         Debug  : ", env!("DS_DEBUG"), "\n",
+        "         Triple : ", env!("DS_TARGET"), " (", env!("DS_PLATFORM"), ")\n",
+        "         Rustc  : ", env!("DS_RUSTC"),
+    )
+)]
 pub struct Cli {
     /// The prompt to send to the model. Omit to read from stdin (e.g., pipe input).
     pub prompt: Option<String>,
