@@ -15,8 +15,6 @@ pub struct ConfigFile {
     #[serde(default)]
     pub default_provider: Option<String>,
     #[serde(default)]
-    pub default_model: Option<String>,
-    #[serde(default)]
     pub providers: Vec<Provider>,
 }
 
@@ -156,7 +154,7 @@ pub fn load(
 
     let base_url = validate_base_url(provider)?;
     let api_key = resolve_api_key(provider, allow_missing_key)?;
-    let model = resolve_model(model, provider, &config_file)?;
+    let model = resolve_model(model, provider)?;
 
     if verbose {
         match config_path.as_deref() {
@@ -264,16 +262,11 @@ fn resolve_api_key(
     }
 }
 
-/// Determine the model (CLI > provider > config file > hardcoded default).
-fn resolve_model(
-    cli_model: Option<&str>,
-    provider: &Provider,
-    config_file: &ConfigFile,
-) -> Result<String, ConfigError> {
+/// Determine the model (CLI > provider > hardcoded default).
+fn resolve_model(cli_model: Option<&str>, provider: &Provider) -> Result<String, ConfigError> {
     let model = cli_model
         .map(String::from)
         .or_else(|| provider.default_model.clone())
-        .or_else(|| config_file.default_model.clone())
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
     if model.trim().is_empty() {
         return Err(ConfigError::EmptyModel);
@@ -285,7 +278,6 @@ fn resolve_model(
 fn default_config_file() -> ConfigFile {
     ConfigFile {
         default_provider: Some(DEFAULT_PROVIDER.into()),
-        default_model: Some(DEFAULT_MODEL.into()),
         providers: vec![Provider {
             name: DEFAULT_PROVIDER.into(),
             api_key: None,

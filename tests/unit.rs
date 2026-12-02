@@ -312,7 +312,6 @@ fn test_load_model_precedence() {
         "precedence",
         r#"
 default_provider = "p"
-default_model = "cfg-model"
 
 [[providers]]
 name = "p"

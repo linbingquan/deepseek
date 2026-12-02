@@ -1,5 +1,4 @@
 default_provider = "deepseek"
-default_model = "deepseek-flash"
 
 [[providers]]
 name = "deepseek"
