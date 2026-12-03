@@ -104,11 +104,14 @@ async fn main() {
     }
 
     if verbose && let Some(ref key) = effective_config.api_key {
+        // Report the effective prompt (replacement + appends), matching
+        // `--dry-run` and `--show-system-prompt`.
+        let verbose_system = system.compose(None);
         eprint_verbose_info(
             key,
             &effective_config.base_url,
             &effective_config.model,
-            system.replace.as_deref(),
+            verbose_system.as_deref(),
         );
     }
 

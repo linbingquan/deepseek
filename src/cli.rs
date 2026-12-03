@@ -67,7 +67,7 @@ pub struct Cli {
     pub show_system_prompt: bool,
 
     /// Append each full turn (request + response + reasoning) to a JSONL log
-    /// in the config directory. Never writes to stdout.
+    /// in the state directory. Never writes to stdout.
     #[arg(long)]
     pub record: bool,
 

@@ -164,7 +164,7 @@ Empty values are skipped during resolution. Empty strings from the config, from 
 | `--record` | Append each full turn (request + response + reasoning) to a JSONL log in the state directory |
 | `--no-record-reasoning` | With `--record`, omit the reasoning text from the log entry |
 
-`--no-thinking` is a CLI flag only; it is never stored in `config.toml`. The legacy `--no-reasoning` and `--stream <BOOL>` flags have been removed. `--system` was renamed to `--system-prompt` (no alias) in this breaking change.
+`--no-thinking` is a CLI flag only; it is never stored in `config.toml`.
 
 ## Execute mode (`-e` / `--execute`)
 

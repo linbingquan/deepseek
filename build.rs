@@ -61,6 +61,9 @@ fn main() {
         println!("cargo:rustc-env={key}={value}");
     }
 
-    // Re-run when the checked-out commit changes.
+    // Re-run when the checked-out commit changes. HEAD alone is not enough:
+    // on a new commit within the same branch HEAD (a symref) keeps the same
+    // content, so also watch refs/ — the ref file that actually changes.
     println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/refs");
 }
