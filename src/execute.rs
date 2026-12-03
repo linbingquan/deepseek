@@ -13,6 +13,7 @@
 use crate::client::{ApiClient, AppError};
 use crate::consts::{EXPLAIN_SHELL_PROMPT, SHELL_ENV_VAR, SHELL_PROMPT_TEMPLATE};
 use crate::message::Message;
+use crate::record::{Record, RecordConfig, append_record, show_system_prompt};
 use crate::run::{RunOptions, run_with};
 use std::io::{self, BufRead, Write};
 use std::process::Command;
@@ -145,6 +146,24 @@ pub fn detect_shell_from(
 /// A short platform description embedded in the shell system prompt.
 /// On Linux, `/etc/os-release` provides a friendlier distro name; no external
 /// crate is needed.
+/// Strip a trailing desktop-environment / edition qualifier from a Linux
+/// `PRETTY_NAME`, e.g. `Fedora Linux 45 (COSMIC)` -> `Fedora Linux 45`.
+/// The GUI flavour is irrelevant to generating shell commands and can steer
+/// the model into reasoning about desktop-specific tooling; the distro name
+/// and version (which determine the package manager) are kept. Only a single
+/// trailing parenthesised segment is removed, and only when the value ends
+/// with `)`, so names like `Ubuntu 24.04.3 LTS` are left untouched.
+pub fn strip_desktop_qualifier(pretty: &str) -> &str {
+    let pretty = pretty.trim();
+    if !pretty.ends_with(')') {
+        return pretty;
+    }
+    match pretty.rfind(" (") {
+        Some(pos) if pos > 0 => pretty[..pos].trim_end(),
+        _ => pretty,
+    }
+}
+
 pub fn platform_description() -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -156,7 +175,7 @@ pub fn platform_description() -> String {
         {
             let pretty = line["PRETTY_NAME=".len()..].trim().trim_matches('"');
             if !pretty.is_empty() {
-                return format!("{pretty} ({os} {arch})");
+                return format!("{} ({os} {arch})", strip_desktop_qualifier(pretty));
             }
         }
     }
@@ -555,6 +574,10 @@ pub struct ExecuteOptions<'a> {
     pub interactive: bool,
     /// ANSI colour on stderr (TTY only).
     pub color: bool,
+    /// Print the effective (built-in or custom) system prompt to stderr.
+    pub show_system: bool,
+    /// Optional request-log configuration. `None` disables recording.
+    pub record: Option<RecordConfig>,
 }
 
 /// Generate, clean, confirm and optionally run a shell command.
@@ -578,6 +601,9 @@ where
         Some(custom) => custom.to_string(),
         None => build_shell_prompt(&shell, &platform_description()),
     };
+    if opts.show_system {
+        show_system_prompt(Some(&system), err)?;
+    }
 
     // Outer loop: only `revise` regenerates the command.
     loop {
@@ -604,10 +630,38 @@ where
             return Err(AppError::Prompt("no command generated".to_string()));
         };
 
+        // Record one entry per generated command. `action`/`exit` are filled
+        // in at the point a decision is made (see `finish` below).
+        let finish = |action: &str, exit: Option<i32>, err: &mut E| -> io::Result<()> {
+            if let Some(cfg) = &opts.record {
+                let reasoning = if cfg.log_reasoning {
+                    outcome.reasoning.as_str()
+                } else {
+                    ""
+                };
+                let record = Record::new(
+                    "execute",
+                    opts.model,
+                    &system,
+                    &opts.prompt,
+                    reasoning,
+                    &outcome.answer,
+                    Some(&command),
+                    Some(action),
+                    exit,
+                );
+                if let Err(e) = append_record(&cfg.path, &record) {
+                    writeln!(err, "Warning: could not write record: {e}")?;
+                }
+            }
+            Ok(())
+        };
+
         if opts.dry_run {
             writeln!(err, "Command (dry run, not executed):")?;
             writeln!(err, "{command}")?;
             err.flush()?;
+            finish("dry-run", None, err)?;
             return Ok(ExecuteDecision::DryRun);
         }
 
@@ -616,6 +670,7 @@ where
             //   deepseek -e "list txt files" | sh
             writeln!(out, "{command}")?;
             out.flush()?;
+            finish("printed", None, err)?;
             return Ok(ExecuteDecision::Printed);
         }
 
@@ -632,6 +687,7 @@ where
             match read_action(&prompt_text)? {
                 Action::Execute => {
                     let code = run_shell_command(&shell, &command)?;
+                    finish("execute", Some(code), err)?;
                     return Ok(ExecuteDecision::Executed(code));
                 }
                 Action::Revise => {
@@ -666,9 +722,13 @@ where
                         )?;
                         err.flush()?;
                     }
+                    finish("copy", None, err)?;
                     return Ok(ExecuteDecision::Copied);
                 }
-                Action::Quit => return Ok(ExecuteDecision::Quit),
+                Action::Quit => {
+                    finish("quit", None, err)?;
+                    return Ok(ExecuteDecision::Quit);
+                }
             }
         }
     }

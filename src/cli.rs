@@ -53,6 +53,20 @@ pub struct Cli {
     /// Print diagnostics (config file, provider, base URL) to stderr
     #[arg(long)]
     pub verbose: bool,
+
+    /// Print the effective system prompt to stderr, then continue as usual
+    /// (in --execute mode this includes the generated shell prompt)
+    #[arg(long = "show-system")]
+    pub show_system: bool,
+
+    /// Append each full turn (request + response + reasoning) to a JSONL log
+    /// in the config directory. Never writes to stdout.
+    #[arg(long)]
+    pub record: bool,
+
+    /// With --record: omit the reasoning text from the log entry
+    #[arg(long = "no-record-reasoning")]
+    pub no_record_reasoning: bool,
 }
 
 #[cfg(test)]
@@ -95,6 +109,27 @@ mod tests {
         assert!(cli.execute);
         let cli = Cli::parse_from(vec!["deepseek", "hello"]);
         assert!(!cli.execute);
+    }
+
+    #[test]
+    fn test_show_system_and_record_flags() {
+        let cli = Cli::parse_from(vec!["deepseek", "--show-system", "--record", "hello"]);
+        assert!(cli.show_system);
+        assert!(cli.record);
+        assert!(!cli.no_record_reasoning);
+
+        let cli = Cli::parse_from(vec![
+            "deepseek",
+            "--record",
+            "--no-record-reasoning",
+            "hello",
+        ]);
+        assert!(cli.record);
+        assert!(cli.no_record_reasoning);
+
+        let cli = Cli::parse_from(vec!["deepseek", "hello"]);
+        assert!(!cli.show_system);
+        assert!(!cli.record);
     }
 
     #[test]

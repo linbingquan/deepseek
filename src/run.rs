@@ -32,9 +32,13 @@ pub struct RunOptions<'a> {
 /// The collected result of one run. `answer` is the exact bytes written to
 /// stdout (content only, no reasoning), captured so a future session layer can
 /// append the assistant turn without re-reading stdout or touching this file.
+/// `reasoning` is the full thinking text received from the model (including
+/// late deltas that are captured but not forwarded to stderr), collected for
+/// the optional request log; it never enters the message list or stdout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
     pub answer: String,
+    pub reasoning: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +65,10 @@ struct Emitter<O: Write, E: Write> {
     /// Exact content bytes written to stdout, collected for a future session
     /// layer. Reasoning is never captured — it must not enter the message list.
     answer: String,
+    /// Full reasoning text received, collected for the request log. Late
+    /// deltas after content starts are captured here but not forwarded to
+    /// stderr. Kept here (never in `answer`) so stdout stays byte-clean.
+    reasoning: String,
 }
 
 impl<O: Write, E: Write> Emitter<O, E> {
@@ -74,6 +82,7 @@ impl<O: Write, E: Write> Emitter<O, E> {
             reasoning_seen: false,
             err_ends_with_newline: true,
             answer: String::new(),
+            reasoning: String::new(),
         }
     }
 
@@ -87,6 +96,11 @@ impl<O: Write, E: Write> Emitter<O, E> {
     fn emit(&mut self, chunk: OutputChunk) -> Result<(), AppError> {
         match chunk {
             OutputChunk::Reasoning(text) => {
+                // Keep the complete reasoning for the optional request log,
+                // regardless of whether this delta is displayed (late deltas
+                // after content are dropped from stderr). It is never written
+                // to stdout and never enters the message list.
+                self.reasoning.push_str(&text);
                 // Once the answer has started, later reasoning is dropped
                 // (rare but valid) — never switch back to the Think phase.
                 if self.phase == Phase::Content {
@@ -169,6 +183,7 @@ where
     let finish = emitter.finish();
     result.and(finish).map(|()| RunOutcome {
         answer: emitter.answer,
+        reasoning: emitter.reasoning,
     })
 }
 

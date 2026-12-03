@@ -4,8 +4,10 @@ use async_trait::async_trait;
 use deepseek::{
     Action, ApiClient, AppError, Content, ExecuteDecision, ExecuteOptions, Message, OutputChunk,
     Role, Shell, clean_command, describe_command, detect_shell_from, execute, extract_code_block,
-    menu_prompt, parse_action, read_action_line_mode, run_shell_command, strip_think_tags,
+    menu_prompt, parse_action, read_action_line_mode, run_shell_command, strip_desktop_qualifier,
+    strip_think_tags,
 };
+use deepseek::record::RecordConfig;
 #[cfg(feature = "interactive")]
 use deepseek::{copy_command, copy_via};
 use futures_util::stream;
@@ -90,6 +92,27 @@ fn shell_prompt_interpolates_shell_and_platform() {
     );
     assert!(prompt.contains("bash commands for Ubuntu 24.04 (linux x86_64)"));
     assert!(!prompt.contains('{'), "no unresolved placeholders");
+}
+
+#[test]
+fn strip_desktop_qualifier_removes_gui_edition_but_keeps_distro() {
+    assert_eq!(
+        strip_desktop_qualifier("Fedora Linux 45 (COSMIC)"),
+        "Fedora Linux 45"
+    );
+    assert_eq!(
+        strip_desktop_qualifier("Linux Mint 22 (Xfce Edition)"),
+        "Linux Mint 22"
+    );
+    // No trailing ')' — leave untouched.
+    assert_eq!(
+        strip_desktop_qualifier("Ubuntu 24.04.3 LTS"),
+        "Ubuntu 24.04.3 LTS"
+    );
+    // Parenthesis with no preceding space (not an edition qualifier).
+    assert_eq!(strip_desktop_qualifier("generic(x86)"), "generic(x86)");
+    // Leading whitespace is trimmed.
+    assert_eq!(strip_desktop_qualifier("  Fedora 41 (KDE)  "), "Fedora 41");
 }
 
 // ---------------------------------------------------------------------------
@@ -230,6 +253,8 @@ fn options<'a>(model: &'a str, prompt: &str) -> ExecuteOptions<'a> {
         dry_run: false,
         interactive: false,
         color: false,
+        show_system: false,
+        record: None,
     }
 }
 
@@ -457,4 +482,77 @@ fn copy_via_reports_success_and_writes_only_confirmation_to_err() {
     let mut err = Vec::new();
     assert!(copy_via("/bin/sh", &["-c", "cat >/dev/null"], "echo hi", &mut err).unwrap());
     assert_eq!(String::from_utf8(err).unwrap(), "✓ Copied the command.\n");
+}
+
+// ---------------------------------------------------------------------------
+// --show-system / --record observability
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn show_system_prints_effective_prompt_and_record_writes_execute_entry() {
+    let client = MockClient::new(vec![
+        OutputChunk::Reasoning("thinking hard".to_string()),
+        content("```bash\necho logged\n```"),
+    ]);
+    let dir = std::env::temp_dir().join(format!("ds-exec-record-{}", std::process::id()));
+    let log = dir.join("requests.jsonl");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut opts = options("m", "list files");
+    opts.system = Some("CUSTOM SYSTEM");
+    opts.show_system = true;
+    opts.record = Some(RecordConfig::with_path(log.clone(), true));
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let decision = execute(&client, opts, &mut out, &mut err).await.unwrap();
+    assert_eq!(decision, ExecuteDecision::Printed);
+
+    // show-system reached stderr, never stdout.
+    let err_text = String::from_utf8(err).unwrap();
+    assert!(err_text.contains("System prompt:\nCUSTOM SYSTEM"));
+    let out_text = String::from_utf8(out).unwrap();
+    assert!(!out_text.contains("System prompt"));
+    assert_eq!(out_text.trim(), "echo logged");
+
+    // one JSONL line with the execute decision context.
+    let text = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let value: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(value["mode"], "execute");
+    assert_eq!(value["system"], "CUSTOM SYSTEM");
+    assert_eq!(value["user"], "list files");
+    assert_eq!(value["reasoning"], "thinking hard");
+    assert_eq!(value["command"], "echo logged");
+    assert_eq!(value["action"], "printed");
+    assert!(value.get("exit").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn record_omits_reasoning_when_disabled() {
+    let client = MockClient::new(vec![
+        OutputChunk::Reasoning("secret reasoning".to_string()),
+        content("echo hi"),
+    ]);
+    let dir = std::env::temp_dir().join(format!("ds-exec-noreason-{}", std::process::id()));
+    let log = dir.join("requests.jsonl");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut opts = options("m", "p");
+    opts.record = Some(RecordConfig::with_path(log.clone(), false));
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    execute(&client, opts, &mut out, &mut err).await.unwrap();
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(value["reasoning"], "");
+    // reasoning still reached stderr for the user — only the log omits it.
+    assert!(String::from_utf8(err).unwrap().contains("secret reasoning"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

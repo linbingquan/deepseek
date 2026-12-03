@@ -6,6 +6,7 @@ use deepseek::config::{eprint_verbose_info, format_api_key_display, load};
 use deepseek::execute::{ExecuteOptions, execute};
 use deepseek::message::Message;
 use deepseek::prompt::resolve_prompt_from_stdin;
+use deepseek::record::{Record, RecordConfig, append_record, show_system_prompt};
 use deepseek::run::{RunOptions, run_with};
 use std::io::IsTerminal;
 use std::process;
@@ -78,6 +79,9 @@ async fn main() {
         if let Some(s) = cli.system.as_deref() {
             eprintln!("  System:    <{} chars>", s.chars().count());
         }
+        if cli.show_system {
+            let _ = show_system_prompt(cli.system.as_deref(), &mut std::io::stderr().lock());
+        }
         eprintln!(
             "Dry run: request would be sent to {} (model: {})",
             effective_config.base_url, effective_config.model
@@ -93,6 +97,8 @@ async fn main() {
             cli.system.as_deref(),
         );
     }
+
+    let record_config = cli.record.then(|| RecordConfig::new(!cli.no_record_reasoning));
 
     let prompt = resolve_prompt_from_stdin(cli.prompt.clone())
         .unwrap_or_else(|e| handle_error_and_exit(AppError::Prompt(e), verbose));
@@ -127,6 +133,8 @@ async fn main() {
                 dry_run: cli.dry_run,
                 interactive,
                 color,
+                show_system: cli.show_system,
+                record: record_config.clone(),
             },
             &mut std::io::stdout().lock(),
             &mut std::io::stderr().lock(),
@@ -144,6 +152,9 @@ async fn main() {
     // layer all consume a generic message list, so a future session/tool loop
     // only needs to build a longer list at this boundary.
     let mut messages = Vec::new();
+    if cli.show_system {
+        let _ = show_system_prompt(cli.system.as_deref(), &mut std::io::stderr().lock());
+    }
     if let Some(sys) = cli.system.as_deref() {
         messages.push(Message::system(sys));
     }
@@ -160,7 +171,32 @@ async fn main() {
     };
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
-    if let Err(e) = run_with(&client, &options, stdout.lock(), stderr.lock()).await {
-        handle_error_and_exit(e, verbose);
+    let result = run_with(&client, &options, stdout.lock(), stderr.lock()).await;
+    match result {
+        Ok(outcome) => {
+            if let Some(cfg) = &record_config {
+                let system = cli.system.as_deref().unwrap_or("");
+                let reasoning = if cfg.log_reasoning {
+                    outcome.reasoning.as_str()
+                } else {
+                    ""
+                };
+                let record = Record::new(
+                    "chat",
+                    &effective_config.model,
+                    system,
+                    &prompt,
+                    reasoning,
+                    &outcome.answer,
+                    None,
+                    None,
+                    None,
+                );
+                if let Err(e) = append_record(&cfg.path, &record) {
+                    eprintln!("Warning: could not write record: {e}");
+                }
+            }
+        }
+        Err(e) => handle_error_and_exit(e, verbose),
     }
 }

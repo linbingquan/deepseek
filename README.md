@@ -128,6 +128,9 @@ Empty values are skipped during resolution. Empty strings from the config, from 
 | `--config <PATH>` | Use an alternate config file |
 | `--dry-run` | Print the effective config to stderr, then exit. With `-e`, print the generated command without running it |
 | `--verbose` | Print diagnostics (config path, provider, base URL, source chain on errors) to stderr |
+| `--show-system` | Print the effective system prompt to stderr, then continue (in `-e`, shows the generated shell prompt; prints `(no system prompt)` in chat mode when none is set) |
+| `--record` | Append each full turn (request + response + reasoning) to a JSONL log in the state directory |
+| `--no-record-reasoning` | With `--record`, omit the reasoning text from the log entry |
 
 `--no-thinking` is a CLI flag only; it is never stored in `config.toml`. The legacy `--no-reasoning` and `--stream <BOOL>` flags have been removed.
 
@@ -154,6 +157,25 @@ The menu mirrors aichat: full option names with the first letter highlighted (cy
 - **Exit codes**: the executed command's exit code is passed through; see the table below.
 
 The single-key menu and clipboard copy use `crossterm` / platform tools and are enabled by the default `interactive` feature. Build with `--no-default-features` to drop the `crossterm` dependency entirely — the menu then falls back to a line-based `e`/`r`/`d`/`q` prompt (press Enter), and `copy` is not offered. `describe` works in both builds since it reuses the API client.
+
+## Inspecting and recording requests
+
+Two opt-in helpers make it easy to see exactly what the model received and replied — useful when tuning prompts or the built-in shell prompt. Both write to **stderr / a log file only**; stdout stays byte-clean.
+
+- **`--show-system`** prints the effective system prompt to stderr and then runs normally. In `-e` mode this is the *generated* shell prompt (with the detected shell/OS interpolated), so you can verify exactly what the model was told. In chat mode with no `--system`, it prints `(no system prompt)` so the absence is explicit.
+- **`--record`** appends one JSON line per turn to `<state-dir>/deepseek/requests.jsonl` — the XDG **state** directory (`$XDG_STATE_HOME`, default `~/.local/state` on Linux), not the config directory: a request log is state, not user-editable config. The file is created with owner-only permissions (`0o600` on Unix). Each line contains `ts` (unix seconds), `mode` (`chat`/`execute`), `model`, `system`, `user`, `reasoning`, `answer` (raw response), and — for execute mode — `command`, `action` (`execute`/`copy`/`quit`/`printed`/`dry-run`; a `revise` request is not logged, only the decision on the regenerated command) and `exit`. Add `--no-record-reasoning` to leave the `reasoning` field empty (reasoning is still shown on stderr as usual). Permissions are reset to `0o600` on the file and `0o700` on its directory on every append, so a manual `chmod` will not persist.
+
+```bash
+deepseek --show-system --record -e "list txt files"
+# stderr: System prompt: ...
+#         execute | revise | describe | copy | quit:
+# ~/.local/state/deepseek/requests.jsonl gets one line with system/user/reasoning/answer/command/action/exit
+
+# Inspect recent turns
+jq . ~/.local/state/deepseek/requests.jsonl | less
+```
+
+Note: prompts may contain secrets; the log is plaintext, so keep the file private and clear it when no longer needed.
 
 ## Output conventions
 
