@@ -120,15 +120,40 @@ Empty values are skipped during resolution. Empty strings from the config, from 
 | Option | Purpose |
 |---|---|
 | `--system <TEXT>` | System prompt |
+| `-e`, `--execute` | Generate a shell command from the prompt, ask before running it (see below) |
 | `--no-thinking` | Disable thinking entirely: sends `thinking: {type: "disabled"}`, so no reasoning is generated. Default: thinking is on and reasoning goes to stderr. |
 | `--no-stream` | Wait for the full response and print it in one shot |
 | `--model <NAME>` | Override the model |
 | `--provider <NAME>` | Override the provider |
 | `--config <PATH>` | Use an alternate config file |
-| `--dry-run` | Print the effective config to stderr, then exit |
+| `--dry-run` | Print the effective config to stderr, then exit. With `-e`, print the generated command without running it |
 | `--verbose` | Print diagnostics (config path, provider, base URL, source chain on errors) to stderr |
 
 `--no-thinking` is a CLI flag only; it is never stored in `config.toml`. The legacy `--no-reasoning` and `--stream <BOOL>` flags have been removed.
+
+## Execute mode (`-e` / `--execute`)
+
+Ask the model for a shell command in natural language, then run it after confirmation:
+
+```bash
+deepseek -e "list all txt files sorted by size"
+# Generated (orange on stderr):  ls -lt *.txt
+# execute | revise | describe | copy | quit:
+```
+
+The menu mirrors aichat: full option names with the first letter highlighted (cyan on a colour terminal), separated by ` | `. Press **Enter** to execute (the default), or the highlighted letter.
+
+- **System prompt**: a strict built-in prompt tells the model to output only a command for the detected shell and OS. An explicit `--system` overrides it entirely (you then own the "command only" guarantee).
+- **Shell detection**: `DEEPSEEK_SHELL` → `$SHELL` (`PSModulePath` / `COMSPEC` on Windows) → `/bin/sh -c` (or `cmd.exe /C`). E.g. `DEEPSEEK_SHELL=/bin/zsh`.
+- **Cleaning**: `<think>…</think>` blocks and markdown fenced blocks are stripped; the result is trimmed. Empty output is an error (exit `1`).
+- **Streaming**: on by default — reasoning reaches stderr token-by-token while the model thinks, so a long generation does not look like a hang. The command text itself is only shown after generation completes (it is captured from the answer, never streamed to stdout). Pass `--no-stream` to wait for the whole reply instead.
+- **Confirmation (TTY)**: `e` runs the command and exits with the command's status; `r` asks for a revision and regenerates (appending your note to the original prompt); `d` makes a second API call to describe the command on stderr, then returns to the same menu; `c` copies the command to the system clipboard and exits; `q` cancels. Ctrl-C also cancels. The command is shown on **stderr** in orange, so stdout stays clean for the command's own output.
+- **Clipboard (`c`)**: uses a native platform command — `wl-copy` → `xclip` → `xsel` on Linux, `pbcopy` on macOS, `clip` on Windows. A tool that is missing **or present but failing** (e.g. `xclip` with no `$DISPLAY`) is skipped; if none works, it reports that on stderr without failing the command.
+- **Non-TTY**: the command is printed to stdout and **never executed**, so it composes safely: `deepseek -e "list txt files" | sh`. This path is taken unless stdin, stdout **and stderr** are all terminals — so a redirected stderr (e.g. `2>/dev/null`) also disables the menu, never running a command you cannot see.
+- **`--dry-run` with `-e`**: still calls the API to generate the command, prints it to stderr, and does not execute.
+- **Exit codes**: the executed command's exit code is passed through; see the table below.
+
+The single-key menu and clipboard copy use `crossterm` / platform tools and are enabled by the default `interactive` feature. Build with `--no-default-features` to drop the `crossterm` dependency entirely — the menu then falls back to a line-based `e`/`r`/`d`/`q` prompt (press Enter), and `copy` is not offered. `describe` works in both builds since it reuses the API client.
 
 ## Output conventions
 
@@ -163,6 +188,7 @@ Piping stdout to a reader that closes early (`deepseek ... | head -n 5`) is trea
 | 3 | Rate limited |
 | 4 | Network error, HTTP 5xx or other HTTP error, stdout write failure |
 | 5 | Response parsing failure |
+| *other* | In `--execute` mode: the exit code of the command that was run |
 
 A closed downstream pipe (for example `deepseek … | head -n 5`) is treated as user-initiated truncation: the process exits `0` without printing an error.
 
@@ -173,4 +199,8 @@ cargo build
 cargo test
 cargo clippy --all-targets
 cargo build --release
+
+# Without the single-key menu (no crossterm dependency):
+cargo build --no-default-features
+cargo test --no-default-features
 ```

@@ -41,9 +41,14 @@ pub struct Cli {
     #[arg(long = "no-thinking")]
     pub no_thinking: bool,
 
-    /// Print effective config to stderr and exit without sending a request
+    /// Print effective config to stderr and exit without sending a request.
+    /// With `--execute`, generate the command but do not run it instead.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Generate a shell command from the prompt and ask before running it
+    #[arg(short = 'e', long)]
+    pub execute: bool,
 
     /// Print diagnostics (config file, provider, base URL) to stderr
     #[arg(long)]
@@ -80,6 +85,16 @@ mod tests {
             cli.config.as_deref(),
             Some(std::path::Path::new("/tmp/x.toml"))
         );
+    }
+
+    #[test]
+    fn test_execute_flag() {
+        let cli = Cli::parse_from(vec!["deepseek", "-e", "list files"]);
+        assert!(cli.execute);
+        let cli = Cli::parse_from(vec!["deepseek", "--execute", "list files"]);
+        assert!(cli.execute);
+        let cli = Cli::parse_from(vec!["deepseek", "hello"]);
+        assert!(!cli.execute);
     }
 
     #[test]

@@ -3,6 +3,7 @@ use deepseek::cli::Cli;
 use deepseek::client::AppError;
 use deepseek::client::http::DeepSeekClient;
 use deepseek::config::{eprint_verbose_info, format_api_key_display, load};
+use deepseek::execute::{ExecuteOptions, execute};
 use deepseek::message::Message;
 use deepseek::prompt::resolve_prompt_from_stdin;
 use deepseek::run::{RunOptions, run_with};
@@ -39,7 +40,9 @@ async fn main() {
         cli.provider.as_deref(),
         cli.model.as_deref(),
         verbose,
-        cli.dry_run,
+        // A plain `--dry-run` needs no key, but `--execute --dry-run` still
+        // calls the API to generate the command, so the key stays required.
+        cli.dry_run && !cli.execute,
     )
     .unwrap_or_else(|e| {
         let message = e.to_string();
@@ -59,7 +62,10 @@ async fn main() {
         process::exit(1);
     });
 
-    if cli.dry_run {
+    // With `--execute`, `--dry-run` means "generate the command but do not run
+    // it", which requires an API call — so the config-only early exit below is
+    // skipped in that mode.
+    if cli.dry_run && !cli.execute {
         // Diagnostics go to stderr so `deepseek ... > out.txt` stays clean.
         eprintln!("Effective config:");
         eprintln!("  Provider:  {}", effective_config.provider);
@@ -99,6 +105,39 @@ async fn main() {
         Ok(client) => client,
         Err(e) => handle_error_and_exit(e, verbose),
     };
+
+    if cli.execute {
+        // Interactive confirmation is only safe when all three streams are
+        // terminals: stdin for the single-key menu, stdout for the command's
+        // own output, and stderr for the command text and menu itself. If
+        // stderr is redirected (e.g. `2>/dev/null`) the user would confirm a
+        // command they cannot see, so fall back to printing it without running.
+        let interactive = std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal();
+        let color = std::io::stderr().is_terminal();
+        let decision = match execute(
+            &client,
+            ExecuteOptions {
+                model: &effective_config.model,
+                prompt,
+                system: cli.system.as_deref(),
+                disable_thinking: cli.no_thinking,
+                stream: !cli.no_stream,
+                dry_run: cli.dry_run,
+                interactive,
+                color,
+            },
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        )
+        .await
+        {
+            Ok(decision) => decision,
+            Err(e) => handle_error_and_exit(e, verbose),
+        };
+        process::exit(decision.exit_code());
+    }
 
     // Assemble the message list here — the only place that knows the CLI
     // shape (optional system + one user prompt). The runner, client and wire

@@ -15,6 +15,21 @@ async-trait = "0.1"
 toml = "1.1.2"
 dirs = "6.0.0"
 
+[features]
+# Single-key confirmation menu (`deepseek -e` on a TTY). Disable with
+# `--no-default-features` to fall back to a zero-dependency line menu; the
+# execute feature itself still works, only the menu input path changes.
+default = ["interactive"]
+interactive = ["dep:crossterm"]
+
+[dependencies.crossterm]
+version = "0.28"
+default-features = false
+# `events` is needed for single-key reads; `windows` enables event handling on
+# Windows. Neither is pulled in when the `interactive` feature is off.
+features = ["events", "windows"]
+optional = true
+
 [profile.release]
 panic = "abort"
 lto = "thin"
