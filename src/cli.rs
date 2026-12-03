@@ -15,9 +15,16 @@ pub struct Cli {
     /// The prompt to send to the model. Omit to read from stdin (e.g., pipe input).
     pub prompt: Option<String>,
 
-    /// System prompt to configure the model's behavior
-    #[arg(long)]
-    pub system: Option<String>,
+    /// Replace the default system prompt with inline text.
+    /// In --execute mode this replaces the built-in shell-command prompt;
+    /// prefer --append-system-prompt to keep the "command only" guarantee.
+    #[arg(long = "system-prompt", value_name = "TEXT")]
+    pub system_prompt: Option<String>,
+
+    /// Append inline text to the system prompt. Repeatable; segments are
+    /// appended in the order given, after the config-file segment.
+    #[arg(long = "append-system-prompt", value_name = "TEXT")]
+    pub append_system_prompt: Vec<String>,
 
     /// Model to use. Overrides config file and default.
     #[arg(long)]
@@ -56,8 +63,8 @@ pub struct Cli {
 
     /// Print the effective system prompt to stderr, then continue as usual
     /// (in --execute mode this includes the generated shell prompt)
-    #[arg(long = "show-system")]
-    pub show_system: bool,
+    #[arg(long = "show-system-prompt")]
+    pub show_system_prompt: bool,
 
     /// Append each full turn (request + response + reasoning) to a JSONL log
     /// in the config directory. Never writes to stdout.
@@ -112,9 +119,14 @@ mod tests {
     }
 
     #[test]
-    fn test_show_system_and_record_flags() {
-        let cli = Cli::parse_from(vec!["deepseek", "--show-system", "--record", "hello"]);
-        assert!(cli.show_system);
+    fn test_show_system_prompt_and_record_flags() {
+        let cli = Cli::parse_from(vec![
+            "deepseek",
+            "--show-system-prompt",
+            "--record",
+            "hello",
+        ]);
+        assert!(cli.show_system_prompt);
         assert!(cli.record);
         assert!(!cli.no_record_reasoning);
 
@@ -128,8 +140,27 @@ mod tests {
         assert!(cli.no_record_reasoning);
 
         let cli = Cli::parse_from(vec!["deepseek", "hello"]);
-        assert!(!cli.show_system);
+        assert!(!cli.show_system_prompt);
         assert!(!cli.record);
+    }
+
+    #[test]
+    fn test_system_prompt_flags() {
+        let cli = Cli::parse_from(vec!["deepseek", "--system-prompt", "BASE", "hi"]);
+        assert_eq!(cli.system_prompt.as_deref(), Some("BASE"));
+        assert!(cli.append_system_prompt.is_empty());
+
+        // --append-system-prompt is repeatable and order is preserved.
+        let cli = Cli::parse_from(vec![
+            "deepseek",
+            "--append-system-prompt",
+            "FIRST",
+            "--append-system-prompt",
+            "SECOND",
+            "hi",
+        ]);
+        assert!(cli.system_prompt.is_none());
+        assert_eq!(cli.append_system_prompt, vec!["FIRST", "SECOND"]);
     }
 
     #[test]
@@ -137,5 +168,8 @@ mod tests {
         // Legacy `--stream` / `--no-reasoning` are gone in this breaking change.
         assert!(Cli::try_parse_from(vec!["deepseek", "--stream", "false", "hi"]).is_err());
         assert!(Cli::try_parse_from(vec!["deepseek", "--no-reasoning", "hi"]).is_err());
+        // Renamed flags: --system -> --system-prompt, --show-system -> --show-system-prompt.
+        assert!(Cli::try_parse_from(vec!["deepseek", "--system", "BASE", "hi"]).is_err());
+        assert!(Cli::try_parse_from(vec!["deepseek", "--show-system", "hi"]).is_err());
     }
 }

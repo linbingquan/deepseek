@@ -15,7 +15,9 @@ pub use client::error::classify_http_error;
 pub use client::http::DeepSeekClient;
 pub use config::EffectiveConfig;
 pub use config::format_api_key_display;
-pub use config::{ConfigError, load, mask_key};
+pub use config::{
+    ConfigError, PromptSources, SystemPromptConfig, load, mask_key,
+};
 pub use message::{Content, Message, Role};
 pub use prompt::resolve_prompt;
 pub use prompt::resolve_prompt_from_stdin;

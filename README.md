@@ -44,8 +44,11 @@ If `PROMPT` is omitted and stdin is not a TTY, the entire stdin is read as the p
 ### Examples
 
 ```bash
-# System prompt to steer behavior
-deepseek --system "You are a senior Rust architect" "Review this module"
+# Replace the system prompt to steer behavior
+deepseek --system-prompt "You are a senior Rust architect" "Review this module"
+
+# Append instructions to the system prompt (repeatable)
+deepseek --append-system-prompt "Reply in Simplified Chinese." "Review this module"
 
 # Full response in one shot
 deepseek --no-stream "Draft a changelog entry for v0.2.0"
@@ -74,12 +77,19 @@ Default path: `~/.config/deepseek/config.toml` (`$XDG_CONFIG_HOME` is honored). 
 | base URL | `https://api.deepseek.com` |
 | model | `deepseek-flash` |
 | API key env var | `DEEPSEEK_API_KEY` |
+| system prompt | *(unset — chat has none, -e/describe use built-in)* |
+| append system prompt | *(unset)* |
 
 ### Config file
 
 ```toml
 default_provider = "deepseek"
-default_model = "deepseek-flash"
+# Whole replacement for the base system prompt (optional). In -e mode this
+# overrides the built-in command-only prompt — see the warning below.
+# system_prompt = "You are a senior Rust architect."
+# Text appended after the base system prompt (optional). CLI
+# --append-system-prompt segments are appended after this one.
+# append_system_prompt = "Reply in Simplified Chinese."
 
 [[providers]]
 name = "deepseek"
@@ -105,13 +115,34 @@ allowed; `api_key` takes precedence.
 
 `base_url` is normalized: surrounding whitespace is trimmed, and trailing slashes are stripped before `/chat/completions` is appended. If the value already ends with `/chat/completions`, it is used as-is (no duplicate path segment). Empty or slash-only values are rejected at load time. Unknown fields in the config file are rejected with a parse error.
 
+### System prompt
+
+There are three system-prompt inputs, resolved once and applied to all three scenes (plain chat, `-e` command generation, and the `-e` `describe` action):
+
+| Input | Effect |
+|---|---|
+| `system_prompt` in config / `--system-prompt <text>` | **Replaces** the scene's base prompt entirely. CLI wins over config. |
+| `append_system_prompt` in config / `--append-system-prompt <text>` | **Appends** after the base (or its replacement). Config segment first, then CLI segments in the order given; `--append-system-prompt` is repeatable. |
+
+The scene's base prompt is: none in plain chat, the built-in command-only prompt in `-e`, and `EXPLAIN_SHELL_PROMPT` in `describe`. If something is appended with no base (plain chat), the appended text itself becomes the system prompt. Values are trimmed; blank values are ignored. `--show-system-prompt` and `--record` both show/log the **effective** composed prompt.
+
+For example, to make the model reply in Chinese while keeping `-e` output a runnable command, use append rather than replace:
+
+```toml
+append_system_prompt = "Think and reply in Simplified Chinese. Keep commands, code, file paths and identifiers unchanged."
+```
+
+> **Warning for `-e`:** `--system-prompt` (or `system_prompt`) replaces the built-in "output only a command" prompt. If you replace it, the "command only" guarantee is yours to keep — the model may emit prose and stdout will no longer be pipe-safe. To *add* rules while keeping that guarantee, use `--append-system-prompt` instead.
+
 ### Resolution precedence
 
 | Field | Order |
 |---|---|
 | provider | `--provider` → `default_provider` in config → built-in `deepseek` |
-| model | `--model` → `providers[].default_model` → `default_model` in config → built-in `deepseek-flash` |
+| model | `--model` → `providers[].default_model` → built-in `deepseek-flash` |
 | api_key | `providers[].api_key` → env var named by `providers[].env_key` → error |
+| system prompt (replace) | `--system-prompt` → `system_prompt` in config → scene built-in |
+| appends | `append_system_prompt` in config, then each `--append-system-prompt` in order |
 
 Empty values are skipped during resolution. Empty strings from the config, from environment variables, or from `--model` are treated as "not set" or rejected accordingly.
 
@@ -119,7 +150,8 @@ Empty values are skipped during resolution. Empty strings from the config, from 
 
 | Option | Purpose |
 |---|---|
-| `--system <TEXT>` | System prompt |
+| `--system-prompt <TEXT>` | Replace the scene's base system prompt entirely (CLI wins over config) |
+| `--append-system-prompt <TEXT>` | Append text to the system prompt; repeatable, applied after the config segment |
 | `-e`, `--execute` | Generate a shell command from the prompt, ask before running it (see below) |
 | `--no-thinking` | Disable thinking entirely: sends `thinking: {type: "disabled"}`, so no reasoning is generated. Default: thinking is on and reasoning goes to stderr. |
 | `--no-stream` | Wait for the full response and print it in one shot |
@@ -128,11 +160,11 @@ Empty values are skipped during resolution. Empty strings from the config, from 
 | `--config <PATH>` | Use an alternate config file |
 | `--dry-run` | Print the effective config to stderr, then exit. With `-e`, print the generated command without running it |
 | `--verbose` | Print diagnostics (config path, provider, base URL, source chain on errors) to stderr |
-| `--show-system` | Print the effective system prompt to stderr, then continue (in `-e`, shows the generated shell prompt; prints `(no system prompt)` in chat mode when none is set) |
+| `--show-system-prompt` | Print the effective system prompt to stderr, then continue (in `-e`, shows the generated shell prompt; prints `(no system prompt)` in chat mode when none is set) |
 | `--record` | Append each full turn (request + response + reasoning) to a JSONL log in the state directory |
 | `--no-record-reasoning` | With `--record`, omit the reasoning text from the log entry |
 
-`--no-thinking` is a CLI flag only; it is never stored in `config.toml`. The legacy `--no-reasoning` and `--stream <BOOL>` flags have been removed.
+`--no-thinking` is a CLI flag only; it is never stored in `config.toml`. The legacy `--no-reasoning` and `--stream <BOOL>` flags have been removed. `--system` was renamed to `--system-prompt` (no alias) in this breaking change.
 
 ## Execute mode (`-e` / `--execute`)
 
@@ -146,7 +178,7 @@ deepseek -e "list all txt files sorted by size"
 
 The menu mirrors aichat: full option names with the first letter highlighted (cyan on a colour terminal), separated by ` | `. Press **Enter** to execute (the default), or the highlighted letter.
 
-- **System prompt**: a strict built-in prompt tells the model to output only a command for the detected shell and OS. An explicit `--system` overrides it entirely (you then own the "command only" guarantee).
+- **System prompt**: a strict built-in prompt tells the model to output only a command for the detected shell and OS. `--system-prompt` replaces it entirely (you then own the "command only" guarantee); `--append-system-prompt` adds rules while keeping it. The `describe` action honours the same replace/append spec, using its own built-in explain prompt as the base.
 - **Shell detection**: `DEEPSEEK_SHELL` → `$SHELL` (`PSModulePath` / `COMSPEC` on Windows) → `/bin/sh -c` (or `cmd.exe /C`). E.g. `DEEPSEEK_SHELL=/bin/zsh`.
 - **Cleaning**: `<think>…</think>` blocks and markdown fenced blocks are stripped; the result is trimmed. Empty output is an error (exit `1`).
 - **Streaming**: on by default — reasoning reaches stderr token-by-token while the model thinks, so a long generation does not look like a hang. The command text itself is only shown after generation completes (it is captured from the answer, never streamed to stdout). Pass `--no-stream` to wait for the whole reply instead.
@@ -162,11 +194,11 @@ The single-key menu and clipboard copy use `crossterm` / platform tools and are 
 
 Two opt-in helpers make it easy to see exactly what the model received and replied — useful when tuning prompts or the built-in shell prompt. Both write to **stderr / a log file only**; stdout stays byte-clean.
 
-- **`--show-system`** prints the effective system prompt to stderr and then runs normally. In `-e` mode this is the *generated* shell prompt (with the detected shell/OS interpolated), so you can verify exactly what the model was told. In chat mode with no `--system`, it prints `(no system prompt)` so the absence is explicit.
+- **`--show-system-prompt`** prints the effective system prompt to stderr and then runs normally. In `-e` mode this is the composed prompt (built-in command prompt or `--system-prompt` replacement, with any appends; shell/OS interpolated). In chat mode with no system and no appends, it prints `(no system prompt)` so the absence is explicit.
 - **`--record`** appends one JSON line per turn to `<state-dir>/deepseek/requests.jsonl` — the XDG **state** directory (`$XDG_STATE_HOME`, default `~/.local/state` on Linux), not the config directory: a request log is state, not user-editable config. The file is created with owner-only permissions (`0o600` on Unix). Each line contains `ts` (unix seconds), `mode` (`chat`/`execute`), `model`, `system`, `user`, `reasoning`, `answer` (raw response), and — for execute mode — `command`, `action` (`execute`/`copy`/`quit`/`printed`/`dry-run`; a `revise` request is not logged, only the decision on the regenerated command) and `exit`. Add `--no-record-reasoning` to leave the `reasoning` field empty (reasoning is still shown on stderr as usual). Permissions are reset to `0o600` on the file and `0o700` on its directory on every append, so a manual `chmod` will not persist.
 
 ```bash
-deepseek --show-system --record -e "list txt files"
+deepseek --show-system-prompt --record -e "list txt files"
 # stderr: System prompt: ...
 #         execute | revise | describe | copy | quit:
 # ~/.local/state/deepseek/requests.jsonl gets one line with system/user/reasoning/answer/command/action/exit

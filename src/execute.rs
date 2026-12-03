@@ -11,6 +11,7 @@
 //! stdout for its own output.
 
 use crate::client::{ApiClient, AppError};
+use crate::config::SystemPromptConfig;
 use crate::consts::{EXPLAIN_SHELL_PROMPT, SHELL_ENV_VAR, SHELL_PROMPT_TEMPLATE};
 use crate::message::Message;
 use crate::record::{Record, RecordConfig, append_record, show_system_prompt};
@@ -395,6 +396,9 @@ fn prompt_revision<E: Write>(err: &mut E) -> io::Result<String> {
 /// Explain a generated command via a second API call using the built-in
 /// explain-shell prompt. Reasoning goes to stderr; the plain-text explanation
 /// is collected then written to stderr so stdout stays byte-clean.
+// Arguments mirror RunOptions plus the command and optional reply language;
+// grouping them into a struct would churn this public API for little gain.
+#[allow(clippy::too_many_arguments)]
 pub async fn describe_command<C, E>(
     client: &C,
     command: &str,
@@ -402,16 +406,19 @@ pub async fn describe_command<C, E>(
     disable_thinking: bool,
     stream: bool,
     color: bool,
+    system_spec: &SystemPromptConfig,
     err: &mut E,
 ) -> Result<(), AppError>
 where
     C: ApiClient + ?Sized,
     E: Write,
 {
-    let messages = vec![
-        Message::system(EXPLAIN_SHELL_PROMPT),
-        Message::user(command),
-    ];
+    // `describe` honours the same replace/append spec as chat and -e. The
+    // explain prompt is its built-in base; a `--system-prompt` overrides it.
+    let system = system_spec
+        .compose(Some(EXPLAIN_SHELL_PROMPT))
+        .unwrap_or_else(|| EXPLAIN_SHELL_PROMPT.to_string());
+    let messages = vec![Message::system(&system), Message::user(command)];
     let run_opts = RunOptions {
         model,
         messages,
@@ -560,8 +567,9 @@ impl ExecuteDecision {
 pub struct ExecuteOptions<'a> {
     pub model: &'a str,
     pub prompt: String,
-    /// An explicit `--system` overrides the built-in shell prompt.
-    pub system: Option<&'a str>,
+    /// Merged system-prompt spec: `replace` overrides the built-in shell
+    /// prompt, `appends` are added after it (also used by describe).
+    pub system: &'a SystemPromptConfig,
     pub disable_thinking: bool,
     /// Stream the generation so reasoning reaches stderr token-by-token
     /// instead of only after the whole reply finishes. The command text is
@@ -575,7 +583,7 @@ pub struct ExecuteOptions<'a> {
     /// ANSI colour on stderr (TTY only).
     pub color: bool,
     /// Print the effective (built-in or custom) system prompt to stderr.
-    pub show_system: bool,
+    pub show_system_prompt: bool,
     /// Optional request-log configuration. `None` disables recording.
     pub record: Option<RecordConfig>,
 }
@@ -597,11 +605,14 @@ where
     E: Write,
 {
     let shell = detect_shell();
-    let system = match opts.system {
-        Some(custom) => custom.to_string(),
-        None => build_shell_prompt(&shell, &platform_description()),
-    };
-    if opts.show_system {
+    let built_in = build_shell_prompt(&shell, &platform_description());
+    // `replace` overrides the built-in command-only prompt; `appends` follow.
+    // The composed value is what is sent, shown and logged, so all three agree.
+    let system = opts
+        .system
+        .compose(Some(&built_in))
+        .unwrap_or_else(|| built_in.clone());
+    if opts.show_system_prompt {
         show_system_prompt(Some(&system), err)?;
     }
 
@@ -706,6 +717,7 @@ where
                         opts.disable_thinking,
                         opts.stream,
                         opts.color,
+                        opts.system,
                         err,
                     )
                     .await?;

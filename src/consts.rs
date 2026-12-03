@@ -32,7 +32,7 @@ pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(90);
 pub const SHELL_ENV_VAR: &str = "DEEPSEEK_SHELL";
 
 /// System prompt used when `--execute` is set and the user did not pass
-/// `--system`. Placeholders `{shell}` and `{os}` are filled at runtime.
+/// `--system-prompt`. Placeholders `{shell}` and `{os}` are filled at runtime.
 ///
 /// Kept deliberately minimal and strict: the model must emit exactly one
 /// runnable command and nothing else, so the answer can be handed to the

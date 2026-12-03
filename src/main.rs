@@ -2,7 +2,9 @@ use clap::Parser;
 use deepseek::cli::Cli;
 use deepseek::client::AppError;
 use deepseek::client::http::DeepSeekClient;
-use deepseek::config::{eprint_verbose_info, format_api_key_display, load};
+use deepseek::config::{
+    SystemPromptConfig, eprint_verbose_info, format_api_key_display, load,
+};
 use deepseek::execute::{ExecuteOptions, execute};
 use deepseek::message::Message;
 use deepseek::prompt::resolve_prompt_from_stdin;
@@ -63,6 +65,14 @@ async fn main() {
         process::exit(1);
     });
 
+    // Merge config-file prompt sources with CLI flags once; all three scenes
+    // (chat, -e generation, -e describe) consume the same spec.
+    let system = SystemPromptConfig::from_sources(
+        &effective_config.prompts,
+        cli.system_prompt.as_deref(),
+        &cli.append_system_prompt,
+    );
+
     // With `--execute`, `--dry-run` means "generate the command but do not run
     // it", which requires an API call — so the config-only early exit below is
     // skipped in that mode.
@@ -76,11 +86,15 @@ async fn main() {
             "  API Key:   {}",
             format_api_key_display(&effective_config.api_key)
         );
-        if let Some(s) = cli.system.as_deref() {
+        // Report the effective prompt (replacement + appends), not just the
+        // replace segment, so this line agrees with `--show-system-prompt` and
+        // with what would actually be sent when appends are configured.
+        let dry_system = system.compose(None);
+        if let Some(ref s) = dry_system {
             eprintln!("  System:    <{} chars>", s.chars().count());
         }
-        if cli.show_system {
-            let _ = show_system_prompt(cli.system.as_deref(), &mut std::io::stderr().lock());
+        if cli.show_system_prompt {
+            let _ = show_system_prompt(dry_system.as_deref(), &mut std::io::stderr().lock());
         }
         eprintln!(
             "Dry run: request would be sent to {} (model: {})",
@@ -94,7 +108,7 @@ async fn main() {
             key,
             &effective_config.base_url,
             &effective_config.model,
-            cli.system.as_deref(),
+            system.replace.as_deref(),
         );
     }
 
@@ -127,13 +141,13 @@ async fn main() {
             ExecuteOptions {
                 model: &effective_config.model,
                 prompt,
-                system: cli.system.as_deref(),
+                system: &system,
                 disable_thinking: cli.no_thinking,
                 stream: !cli.no_stream,
                 dry_run: cli.dry_run,
                 interactive,
                 color,
-                show_system: cli.show_system,
+                show_system_prompt: cli.show_system_prompt,
                 record: record_config.clone(),
             },
             &mut std::io::stdout().lock(),
@@ -151,11 +165,14 @@ async fn main() {
     // shape (optional system + one user prompt). The runner, client and wire
     // layer all consume a generic message list, so a future session/tool loop
     // only needs to build a longer list at this boundary.
+    // In plain chat there is no built-in base: replace (if any) and appends
+    // are assembled directly into the system message.
+    let chat_system = system.compose(None);
     let mut messages = Vec::new();
-    if cli.show_system {
-        let _ = show_system_prompt(cli.system.as_deref(), &mut std::io::stderr().lock());
+    if cli.show_system_prompt {
+        let _ = show_system_prompt(chat_system.as_deref(), &mut std::io::stderr().lock());
     }
-    if let Some(sys) = cli.system.as_deref() {
+    if let Some(sys) = chat_system.as_deref() {
         messages.push(Message::system(sys));
     }
     messages.push(Message::user(&prompt));
@@ -175,7 +192,7 @@ async fn main() {
     match result {
         Ok(outcome) => {
             if let Some(cfg) = &record_config {
-                let system = cli.system.as_deref().unwrap_or("");
+                let system = chat_system.as_deref().unwrap_or("");
                 let reasoning = if cfg.log_reasoning {
                     outcome.reasoning.as_str()
                 } else {

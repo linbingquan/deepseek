@@ -16,6 +16,14 @@ pub struct ConfigFile {
     pub default_provider: Option<String>,
     #[serde(default)]
     pub providers: Vec<Provider>,
+    /// Whole replacement for the base system prompt (chat has none; -e and
+    /// describe have built-in prompts). CLI `--system-prompt` wins over this.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Text appended after the base system prompt. CLI `--append-system-prompt`
+    /// segments are appended after this one.
+    #[serde(default)]
+    pub append_system_prompt: Option<String>,
 }
 
 /// Provider definition in config file.
@@ -40,6 +48,64 @@ pub struct EffectiveConfig {
     /// Whitespace and trailing slashes have been stripped.
     pub base_url: String,
     pub model: String,
+    /// Config-file system-prompt settings, before CLI overrides are merged.
+    pub prompts: PromptSources,
+}
+
+/// System-prompt inputs from config.toml (CLI flags are merged on top by
+/// `SystemPromptConfig::from_sources`). Both values are trimmed; blank means
+/// "not set". `system_prompt` replaces the base, `append_system_prompt` is
+/// appended after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptSources {
+    pub replace: Option<String>,
+    pub append: Option<String>,
+}
+
+/// The fully merged system-prompt spec used by all three scenes (chat, -e,
+/// describe). `replace` overrides the scene's base prompt entirely; `appends`
+/// are appended after the selected base, in order (config first, then each
+/// CLI `--append-system-prompt`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemPromptConfig {
+    pub replace: Option<String>,
+    pub appends: Vec<String>,
+}
+
+impl SystemPromptConfig {
+    /// Merge config-file sources with CLI flags. CLI replace wins over config
+    /// replace; appends are ordered config-first then CLI (declaration order).
+    pub fn from_sources(cfg: &PromptSources, cli_replace: Option<&str>, cli_appends: &[String]) -> Self {
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+        let replace = clean(cli_replace).or_else(|| clean(cfg.replace.as_deref()));
+        let mut appends = Vec::new();
+        if let Some(a) = clean(cfg.append.as_deref()) {
+            appends.push(a);
+        }
+        appends.extend(cli_appends.iter().filter_map(|s| clean(Some(s))));
+        Self { replace, appends }
+    }
+
+    /// Compose the final system prompt for a scene.
+    /// `base` is the scene's built-in prompt (`None` in plain chat). A
+    /// `replace` overrides `base` entirely. Every append is joined with a
+    /// blank line after the selected base. Returns `None` only when nothing
+    /// at all is present (chat with no system and no appends).
+    pub fn compose(&self, base: Option<&str>) -> Option<String> {
+        // A blank `replace` must not mask the scene's base prompt.
+        let replace = self.replace.as_deref().filter(|s| !s.trim().is_empty());
+        let head = replace.or_else(|| base.filter(|s| !s.trim().is_empty()));
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(h) = head {
+            parts.push(h);
+        }
+        parts.extend(self.appends.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
 }
 
 /// Errors raised while resolving configuration.
@@ -167,13 +233,25 @@ pub fn load(
             "EnvKey: {}",
             provider.env_key.as_deref().unwrap_or("(none)")
         );
+        if let Some(s) = config_file.system_prompt.as_deref() {
+            eprintln!("SystemPrompt: <{} chars>", s.trim().chars().count());
+        }
+        if let Some(a) = config_file.append_system_prompt.as_deref() {
+            eprintln!("AppendSystemPrompt: <{} chars>", a.trim().chars().count());
+        }
     }
+
+    let prompts = PromptSources {
+        replace: config_file.system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+        append: config_file.append_system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
+    };
 
     Ok(EffectiveConfig {
         provider: provider_name.to_string(),
         api_key,
         base_url,
         model,
+        prompts,
     })
 }
 
@@ -285,6 +363,8 @@ fn default_config_file() -> ConfigFile {
             base_url: DEFAULT_API_BASE.into(),
             default_model: Some(DEFAULT_MODEL.into()),
         }],
+        system_prompt: None,
+        append_system_prompt: None,
     }
 }
 
@@ -322,5 +402,65 @@ base_ur = "https://example.com"
             default_model: None,
         };
         assert_eq!(validate_base_url(&provider).unwrap(), "https://example.com");
+    }
+
+    #[test]
+    fn test_prompt_sources_round_trip() {
+        let cfg: ConfigFile = toml::from_str(
+            r#"
+system_prompt = "  BASE  "
+append_system_prompt = "  APPEND  "
+
+[[providers]]
+name = "p"
+base_url = "https://example.com"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.system_prompt.as_deref(), Some("  BASE  "));
+        assert_eq!(cfg.append_system_prompt.as_deref(), Some("  APPEND  "));
+    }
+
+    #[test]
+    fn test_from_sources_cli_wins_and_append_order() {
+        let cfg = PromptSources {
+            replace: Some("CFG BASE".into()),
+            append: Some("CFG APPEND".into()),
+        };
+        // CLI replace wins over config; appends are config-first then CLI in order.
+        let spc = SystemPromptConfig::from_sources(
+            &cfg,
+            Some("CLI BASE"),
+            &["CLI A".into(), "CLI B".into()],
+        );
+        assert_eq!(spc.replace.as_deref(), Some("CLI BASE"));
+        assert_eq!(spc.appends, vec!["CFG APPEND", "CLI A", "CLI B"]);
+
+        // No CLI replace → config replace survives; blank CLI replace is ignored.
+        let spc = SystemPromptConfig::from_sources(&cfg, Some("   "), &[]);
+        assert_eq!(spc.replace.as_deref(), Some("CFG BASE"));
+        assert_eq!(spc.appends, vec!["CFG APPEND"]);
+    }
+
+    #[test]
+    fn test_compose_replace_base_and_appends() {
+        // chat: no base, no config → None; appends alone become the system.
+        let empty = SystemPromptConfig::default();
+        assert_eq!(empty.compose(None), None);
+
+        let only_append = SystemPromptConfig { replace: None, appends: vec!["A".into()] };
+        assert_eq!(only_append.compose(None).as_deref(), Some("A"));
+
+        // -e: base is kept when no replace, appends follow.
+        let with_base = SystemPromptConfig { replace: None, appends: vec!["A".into(), "B".into()] };
+        assert_eq!(with_base.compose(Some("BUILT-IN")).as_deref(), Some("BUILT-IN\n\nA\n\nB"));
+
+        // replace overrides base entirely.
+        let replaced = SystemPromptConfig { replace: Some("CUSTOM".into()), appends: vec!["A".into()] };
+        assert_eq!(replaced.compose(Some("BUILT-IN")).as_deref(), Some("CUSTOM\n\nA"));
+
+        // blank segments are dropped.
+        let blanks = SystemPromptConfig { replace: Some("  ".into()), appends: vec!["  ".into(), "X".into()] };
+        assert_eq!(blanks.compose(Some("BUILT-IN")).as_deref(), Some("BUILT-IN\n\nX"));
     }
 }

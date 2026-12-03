@@ -7,6 +7,7 @@ use deepseek::{
     menu_prompt, parse_action, read_action_line_mode, run_shell_command, strip_desktop_qualifier,
     strip_think_tags,
 };
+use deepseek::config::{PromptSources, SystemPromptConfig};
 use deepseek::record::RecordConfig;
 #[cfg(feature = "interactive")]
 use deepseek::{copy_command, copy_via};
@@ -244,16 +245,17 @@ fn content(text: &str) -> OutputChunk {
 }
 
 fn options<'a>(model: &'a str, prompt: &str) -> ExecuteOptions<'a> {
+    static DEFAULT_SPEC: std::sync::OnceLock<SystemPromptConfig> = std::sync::OnceLock::new();
     ExecuteOptions {
         model,
         prompt: prompt.to_string(),
-        system: None,
+        system: DEFAULT_SPEC.get_or_init(SystemPromptConfig::default),
         disable_thinking: false,
         stream: true,
         dry_run: false,
         interactive: false,
         color: false,
-        show_system: false,
+        show_system_prompt: false,
         record: None,
     }
 }
@@ -336,8 +338,13 @@ async fn builtin_shell_prompt_is_injected_as_system_message() {
 #[tokio::test]
 async fn explicit_system_overrides_the_builtin_prompt() {
     let client = MockClient::new(vec![content("echo ok")]);
+    let spec = SystemPromptConfig::from_sources(
+        &PromptSources::default(),
+        Some("MY CUSTOM SYSTEM"),
+        &[],
+    );
     let mut opts = options("m", "p");
-    opts.system = Some("MY CUSTOM SYSTEM");
+    opts.system = &spec;
     let mut out = Vec::new();
     let mut err = Vec::new();
 
@@ -396,7 +403,8 @@ async fn describe_uses_explain_prompt_and_writes_only_to_stderr() {
     ]);
     let mut err = Vec::new();
 
-    describe_command(&client, "ls -la", "model-y", false, true, false, &mut err)
+    let spec = SystemPromptConfig::default();
+    describe_command(&client, "ls -la", "model-y", false, true, false, &spec, &mut err)
         .await
         .unwrap();
 
@@ -485,11 +493,11 @@ fn copy_via_reports_success_and_writes_only_confirmation_to_err() {
 }
 
 // ---------------------------------------------------------------------------
-// --show-system / --record observability
+// --show-system-prompt / --record observability
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn show_system_prints_effective_prompt_and_record_writes_execute_entry() {
+async fn show_system_prompt_prints_effective_prompt_and_record_writes_execute_entry() {
     let client = MockClient::new(vec![
         OutputChunk::Reasoning("thinking hard".to_string()),
         content("```bash\necho logged\n```"),
@@ -498,9 +506,14 @@ async fn show_system_prints_effective_prompt_and_record_writes_execute_entry() {
     let log = dir.join("requests.jsonl");
     let _ = std::fs::remove_dir_all(&dir);
 
+    let spec = SystemPromptConfig::from_sources(
+        &PromptSources::default(),
+        Some("CUSTOM SYSTEM"),
+        &[],
+    );
     let mut opts = options("m", "list files");
-    opts.system = Some("CUSTOM SYSTEM");
-    opts.show_system = true;
+    opts.system = &spec;
+    opts.show_system_prompt = true;
     opts.record = Some(RecordConfig::with_path(log.clone(), true));
 
     let mut out = Vec::new();
@@ -508,7 +521,7 @@ async fn show_system_prints_effective_prompt_and_record_writes_execute_entry() {
     let decision = execute(&client, opts, &mut out, &mut err).await.unwrap();
     assert_eq!(decision, ExecuteDecision::Printed);
 
-    // show-system reached stderr, never stdout.
+    // show-system-prompt reached stderr, never stdout.
     let err_text = String::from_utf8(err).unwrap();
     assert!(err_text.contains("System prompt:\nCUSTOM SYSTEM"));
     let out_text = String::from_utf8(out).unwrap();
@@ -553,6 +566,59 @@ async fn record_omits_reasoning_when_disabled() {
     assert_eq!(value["reasoning"], "");
     // reasoning still reached stderr for the user — only the log omits it.
     assert!(String::from_utf8(err).unwrap().contains("secret reasoning"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn appended_segments_reach_execute_system_and_record() {
+    let client = MockClient::new(vec![content("```bash\necho lang\n```")]);
+    let dir = std::env::temp_dir().join(format!("ds-exec-append-{}", std::process::id()));
+    let log = dir.join("requests.jsonl");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Config append + two CLI appends, merged config-first in order.
+    let cfg = PromptSources {
+        replace: None,
+        append: Some("CFG APPEND".into()),
+    };
+    let spec = SystemPromptConfig::from_sources(
+        &cfg,
+        None,
+        &["CLI A".into(), "CLI B".into()],
+    );
+    let mut opts = options("m", "list files");
+    opts.system = &spec;
+    opts.show_system_prompt = true;
+    opts.record = Some(RecordConfig::with_path(log.clone(), true));
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    execute(&client, opts, &mut out, &mut err).await.unwrap();
+
+    let err_text = String::from_utf8(err).unwrap();
+    assert!(err_text.contains("System prompt:"));
+    assert!(err_text.contains("CFG APPEND"));
+    assert!(err_text.contains("CLI A"));
+    assert!(err_text.contains("CLI B"));
+    // stdout stays a clean command.
+    let out_text = String::from_utf8(out).unwrap();
+    assert_eq!(out_text.trim(), "echo lang");
+
+    let calls = client.calls.lock().unwrap();
+    let Content::Text(sent) = &calls[0].messages[0].content;
+    let sent = sent.clone();
+    assert!(sent.contains("commands"), "built-in shell prompt kept");
+    let cfg_pos = sent.find("CFG APPEND").unwrap();
+    let a_pos = sent.find("CLI A").unwrap();
+    let b_pos = sent.find("CLI B").unwrap();
+    assert!(cfg_pos < a_pos && a_pos < b_pos, "append order preserved");
+
+    let text = std::fs::read_to_string(&log).unwrap();
+    let value: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    let logged_system = value["system"].as_str().unwrap();
+    assert!(logged_system.contains("CFG APPEND"), "appends in logged system");
+    assert!(logged_system.contains("commands"), "built-in shell prompt kept");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

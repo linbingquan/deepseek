@@ -1,4 +1,10 @@
 default_provider = "deepseek"
+# Replace the base system prompt (optional). In -e this overrides the
+# built-in command-only prompt — prefer append_system_prompt to keep it.
+# system_prompt = "You are a senior Rust architect."
+# Append after the base system prompt (optional). CLI
+# --append-system-prompt segments are appended after this one.
+# append_system_prompt = "Reply in Simplified Chinese."
 
 [[providers]]
 name = "deepseek"
